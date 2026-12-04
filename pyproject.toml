@@ -1,5 +1,5 @@
 [build-system]
-requires = ["uv_build==0.13.7"]
+requires = ["uv_build==0.13.9"]
 build-backend = "uv_build"
 
 [project]
@@ -46,14 +46,14 @@ build = [
 ]
 lint = [
     "codespell==2.4.3",
-    "prek==0.5.10",
-    "ruff==0.17.4",
-    "rumdl==0.3.2",
+    "prek==0.5.11",
+    "ruff==0.17.6",
+    "rumdl==0.3.5",
     "zizmor==1.32.0",
 ]
 test = [
-    "coverage[toml]==7.17.2",
-    "hypothesis==6.170.15",
+    "coverage[toml]==7.17.4",
+    "hypothesis==6.170.17",
     "keepachangelog==2.0.0",
     "pytest==9.2.0",
     "pytest-cov==7.1.0",
