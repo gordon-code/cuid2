@@ -25,8 +25,6 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: read # Needed to check out repository
-      id-token: write # Needed to sign SLSA build provenance attestations
-      attestations: write # Needed to persist SLSA build provenance attestations on GitHub
     outputs:
       version: ${{ steps.version.outputs.version }}
       commit: ${{ steps.version.outputs.commit }}
@@ -57,25 +55,11 @@ jobs:
         run: uv build --no-preview --no-sources --clear
       - name: Verify built distributions
         run: uv run --no-sync python -m local.verify_release dist
-      - name: Attest distribution build provenance
-        id: attest
-        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
-        with:
-          subject-path: |
-            dist/*.whl
-            dist/*.tar.gz
       - name: Upload distribution artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dist
           path: dist/*
-          retention-days: 5
-          if-no-files-found: error
-      - name: Upload provenance bundle artifact
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: provenance
-          path: ${{ steps.attest.outputs.bundle-path }}
           retention-days: 5
           if-no-files-found: error
       - name: Upload release notes artifact
@@ -86,9 +70,40 @@ jobs:
           retention-days: 5
           if-no-files-found: error
 
+  # Signing stays apart from the build so that no project or dependency code runs with the signing identity.
+  attest:
+    name: Attest Build Provenance
+    needs: build
+    if: startsWith(github.ref, 'refs/heads/release/')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      id-token: write # Needed to sign SLSA build provenance attestations
+      attestations: write # Needed to persist SLSA build provenance attestations on GitHub
+    steps:
+      - name: Download distribution artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist
+      - name: Attest distribution build provenance
+        id: attest
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: |
+            dist/*.whl
+            dist/*.tar.gz
+      - name: Upload provenance bundle artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: provenance
+          path: ${{ steps.attest.outputs.bundle-path }}
+          retention-days: 5
+          if-no-files-found: error
+
   publish:
     name: Publish to PyPI
-    needs: build
+    needs: [build, attest]
     if: startsWith(github.ref, 'refs/heads/release/')
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -108,7 +123,7 @@ jobs:
 
   github-release:
     name: Create GitHub Release
-    needs: [build, publish]
+    needs: [build, attest, publish]
     if: startsWith(github.ref, 'refs/heads/release/')
     runs-on: ubuntu-latest
     timeout-minutes: 10
