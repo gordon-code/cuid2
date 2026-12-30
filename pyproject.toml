@@ -60,7 +60,7 @@ test = [
     "pytest-mock==3.17.0",
 ]
 typing = [
-    "mypy==2.4.1",
+    "mypy==2.5.0",
     "pyright[nodejs]==1.1.414",
 ]
 
