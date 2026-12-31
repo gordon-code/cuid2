@@ -41,6 +41,30 @@ if TYPE_CHECKING:
     from unittest.mock import Mock
 
 
+class _NotifyingLock:
+    def __init__(self: _NotifyingLock, inner: threading.RLock, on_enter: Callable[[], None]) -> None:
+        self._inner = inner
+        self._on_enter = on_enter
+
+    def __enter__(self: _NotifyingLock) -> bool:
+        self._on_enter()
+        return self._inner.acquire()
+
+    def __exit__(self: _NotifyingLock, *_args: object) -> None:
+        self._inner.release()
+
+
+def _track_random_locks(monkeypatch: pytest.MonkeyPatch, on_enter: Callable[[], None]) -> None:
+    real_random_lock = cuid2.generator._random_lock
+    wrapped_locks: dict[int, _NotifyingLock] = {}
+
+    def tracked_random_lock(pid: int, random_generator: random.Random) -> _NotifyingLock:
+        lock = real_random_lock(pid, random_generator)
+        return wrapped_locks.setdefault(id(lock), _NotifyingLock(lock, on_enter))
+
+    monkeypatch.setattr(cuid2.generator, "_random_lock", tracked_random_lock)
+
+
 class TestCuid:
     #  Tests execution time to ensure that time complexity doesn't increase.
     @pytest.mark.slow
@@ -568,53 +592,50 @@ class TestCuid:
         assert Cuid.is_cuid(cuid.generate())
         assert calls == 3
 
-    def test_concurrent_rebuild_retries_factory_after_failed_child_state_build(self: TestCuid, mocker: Mock) -> None:
+    def test_concurrent_rebuild_retries_factory_after_failed_child_state_build(
+        self: TestCuid,
+        monkeypatch: pytest.MonkeyPatch,
+        mocker: Mock,
+    ) -> None:
         """Tests that a thread waiting on a failed pending source retries the factory instead of reusing it."""
         calls = 0
         in_broken_build = threading.Event()
-        release_broken_build = threading.Event()
+        t2_waiting = threading.Event()
 
         class _BlockingBrokenRandom(random.Random):
             def getrandbits(self: _BlockingBrokenRandom, k: int) -> int:
                 del k
                 in_broken_build.set()
-                assert release_broken_build.wait(timeout=10)
+                assert t2_waiting.wait(timeout=10)
                 msg = "transient concurrent rng failure"
                 raise RuntimeError(msg)
 
         def rng_factory() -> random.Random:
             nonlocal calls
             calls += 1
-            if calls == 2:
-                return _BlockingBrokenRandom(1)
-            return random.Random(calls)  # noqa: S311
+            return _BlockingBrokenRandom(1) if calls == 2 else random.Random(calls)  # noqa: S311
 
         cuid = Cuid(random_generator=rng_factory)
+        _track_random_locks(monkeypatch, lambda: t2_waiting.set() if threading.current_thread().name == "t2" else None)
         mocker.patch("os.getpid", return_value=os.getpid() + 1)
 
         first_errors: list[BaseException] = []
         second_results: list[str] = []
         second_errors: list[BaseException] = []
 
-        def first_worker() -> None:
+        def run_worker(results: list[str] | None, errors: list[BaseException]) -> None:
             try:
-                cuid.generate()
+                value = cuid.generate()
+                if results is not None:
+                    results.append(value)
             except BaseException as exc:  # noqa: BLE001
-                first_errors.append(exc)
+                errors.append(exc)
 
-        def second_worker() -> None:
-            try:
-                second_results.append(cuid.generate())
-            except BaseException as exc:  # noqa: BLE001
-                second_errors.append(exc)
-
-        t1 = threading.Thread(target=first_worker, daemon=True)
+        t1 = threading.Thread(target=run_worker, args=(None, first_errors), name="t1", daemon=True)
         t1.start()
         assert in_broken_build.wait(timeout=10)
-        t2 = threading.Thread(target=second_worker, daemon=True)
+        t2 = threading.Thread(target=run_worker, args=(second_results, second_errors), name="t2", daemon=True)
         t2.start()
-        time.sleep(0.05)  # let t2 read _pending_source and block on source.build_lock
-        release_broken_build.set()
         t1.join(timeout=5)
         t2.join(timeout=5)
 
@@ -690,6 +711,17 @@ class TestCuid:
         rng_factory = mocker.Mock(return_value=rng)
         drawing = threading.Event()
         rebuilding = threading.Event()
+        rebuilders_waiting = threading.Event()
+        waiting_count = 0
+        waiting_guard = threading.Lock()
+
+        def on_lock_enter() -> None:
+            nonlocal waiting_count
+            if threading.current_thread().name.startswith("rebuilder-"):
+                with waiting_guard:
+                    waiting_count += 1
+                    if waiting_count == 2:
+                        rebuilders_waiting.set()
 
         def counter_factory(start: int) -> Callable[[], int]:
             count = utils.create_counter(start)
@@ -698,7 +730,7 @@ class TestCuid:
                 if threading.current_thread().name == "drawer":
                     drawing.set()
                     assert rebuilding.wait(timeout=10)
-                    time.sleep(0.2)  # let the rebuilding threads block on the shared random generator lock
+                    assert rebuilders_waiting.wait(timeout=10)
                     create_id()
                 return count()
 
@@ -706,6 +738,7 @@ class TestCuid:
 
         cuid = Cuid(random_generator=rng_factory, counter=counter_factory)
         clone = copy.deepcopy(cuid)
+        _track_random_locks(monkeypatch, on_lock_enter)
         monkeypatch.setattr(cuid2.generator, "_default_generator", Cuid())
         mocker.patch("os.getpid", return_value=os.getpid() + 1)
         cuid.generate()
@@ -719,7 +752,10 @@ class TestCuid:
 
         generated: list[str] = []
         drawer = threading.Thread(target=lambda: generated.append(cuid.generate()), name="drawer", daemon=True)
-        rebuilders = [threading.Thread(target=lambda: generated.append(clone.generate()), daemon=True) for _ in "ab"]
+        rebuilders = [
+            threading.Thread(target=lambda: generated.append(clone.generate()), name=f"rebuilder-{tag}", daemon=True)
+            for tag in "ab"
+        ]
         drawer.start()
         assert drawing.wait(timeout=10)
         for thread in rebuilders:
