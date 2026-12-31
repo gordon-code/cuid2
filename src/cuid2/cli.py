@@ -7,7 +7,7 @@ import io
 import os
 import sys
 from argparse import SUPPRESS, Action, ArgumentParser, ArgumentTypeError, RawDescriptionHelpFormatter
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from functools import partial
 from typing import TYPE_CHECKING
 
@@ -18,7 +18,7 @@ __all__ = ["main"]
 
 if TYPE_CHECKING:
     from argparse import Namespace
-    from collections.abc import Callable, Iterable, Iterator, Sequence
+    from collections.abc import Callable, Generator, Iterable, Iterator, Sequence
     from random import Random
     from typing import TextIO
 
@@ -279,6 +279,30 @@ def _validate_mode_flags(parser: ArgumentParser, cli_args: Namespace) -> None:
         parser.error("arguments -n/-c/--count and -f/--fingerprint are not allowed with --check/--validate")
 
 
+@contextmanager
+def _blocking_reads(stdin: TextIO) -> Generator[None, None, None]:
+    # Text streams report a nonblocking descriptor with no data yet as end of file, so wait for the writer instead.
+    # O_NONBLOCK is shared with every process that inherited the open file, so it is restored afterwards.
+    try:
+        fd = stdin.fileno()
+        blocking = os.get_blocking(fd)
+    except PermissionError:
+        raise
+    except (AttributeError, OSError, TypeError, ValueError):
+        # Streams without a usable descriptor are read as they are (os.get_blocking needs Python 3.12+ on Windows).
+        yield
+        return
+    if blocking:
+        yield
+        return
+    # A failure here propagates: reading anyway could stop early and report unchecked lines as valid.
+    os.set_blocking(fd, True)
+    try:
+        yield
+    finally:
+        os.set_blocking(fd, False)
+
+
 def _iter_candidates(check_arg: str) -> Iterator[str]:
     if check_arg != "-":
         yield check_arg
@@ -287,15 +311,16 @@ def _iter_candidates(check_arg: str) -> Iterator[str]:
     if stdin is None:
         msg = "stdin is closed"
         raise ValueError(msg)
-    if isinstance(stdin, io.TextIOWrapper):
-        with suppress(io.UnsupportedOperation):
-            stdin.reconfigure(encoding="utf-8", errors="surrogateescape")
     empty = True
-    for line in stdin:
-        candidate = line.rstrip("\r\n")
-        if candidate:
-            empty = False
-            yield candidate
+    with _blocking_reads(stdin):
+        if isinstance(stdin, io.TextIOWrapper):
+            with suppress(io.UnsupportedOperation):
+                stdin.reconfigure(encoding="utf-8", errors="surrogateescape")
+        for line in stdin:
+            candidate = line.rstrip("\r\n")
+            if candidate:
+                empty = False
+                yield candidate
     if empty:
         yield ""
 

@@ -8,6 +8,13 @@ This repository continues the `overflowdigital` `cuid2` package (`b02c8ca`); ver
 
 ## [Unreleased]
 
+### Fixed
+
+- Counters from `create_counter` no longer deadlock in a forked child when another parent thread held the counter's lock at fork time, and a call re-entered during an increment no longer returns the same value as the outer call.
+- `cuid2 --check -` now waits for the writer when `stdin` is nonblocking instead of treating a pause as end of input and exiting before every line is checked.
+- The default fingerprint no longer raises `UnicodeEncodeError` when an environment variable name is not valid UTF-8.
+- `Cuid` instances that use the same random generator object, such as `copy.deepcopy()` copies whose factory returns a shared instance, now share one lock instead of drawing from it concurrently, and `copy.deepcopy()` now deep-copies attributes that subclasses declare in `__slots__`.
+
 ## [3.1.0] - 2026-11-21
 
 ### Changed

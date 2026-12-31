@@ -9,6 +9,7 @@ import runpy
 import subprocess
 import sys
 import tempfile
+import threading
 from typing import TYPE_CHECKING
 
 import pytest
@@ -461,6 +462,57 @@ class TestCli:
             captured = capsys.readouterr()
             assert captured.out == f"{valid_id}: valid\n"
             assert captured.err == ""
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX nonblocking pipes required")
+    @pytest.mark.parametrize(("blocking", "quiet"), [(False, False), (False, True), (True, False)])
+    def test_cli_check_pipe_stdin_reads_until_eof(
+        self: TestCli,
+        blocking: bool,
+        quiet: bool,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """Tests that --check - waits for a slow writer, even on a nonblocking pipe, and keeps the blocking mode."""
+        valid_id = create_id()
+        read_fd, write_fd = os.pipe()
+        os.set_blocking(read_fd, blocking)
+        os.write(write_fd, f"{valid_id}\nbad".encode())
+
+        def finish_writing() -> None:
+            os.write(write_fd, b"_ID\n")
+            os.close(write_fd)
+
+        writer = threading.Timer(0.3, finish_writing)
+        with os.fdopen(read_fd, encoding="utf-8") as stdin:
+            monkeypatch.setattr("sys.stdin", stdin)
+            writer.start()
+            try:
+                _assert_cli_exits(["--check", "-", *(["-q"] if quiet else [])], 1)
+            finally:
+                writer.join()
+            assert os.get_blocking(read_fd) is blocking
+        assert capsys.readouterr().out == ("" if quiet else f"{valid_id}: valid\nbad_ID: invalid\n")
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX nonblocking pipes required")
+    @pytest.mark.parametrize("target", ["os.get_blocking", "os.set_blocking"])
+    def test_cli_check_nonblocking_stdin_fails_when_blocking_mode_cannot_be_set(
+        self: TestCli,
+        target: str,
+        mocker: Mock,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Tests that --check - never reports success when blocking mode cannot be queried or enabled."""
+        read_fd, write_fd = os.pipe()
+        os.set_blocking(read_fd, False)
+        try:
+            os.write(write_fd, f"{create_id()}\n".encode())
+            with os.fdopen(read_fd, encoding="utf-8") as stdin:
+                monkeypatch.setattr("sys.stdin", stdin)
+                mocker.patch(target, side_effect=PermissionError("denied"))
+                with pytest.raises(PermissionError, match="denied"):
+                    cli_main(["--check", "-"])
+        finally:
+            os.close(write_fd)
 
     def test_cli_closed_stdio(
         self: TestCli,
