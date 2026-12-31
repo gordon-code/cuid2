@@ -514,6 +514,108 @@ class TestCli:
         finally:
             os.close(write_fd)
 
+    @pytest.mark.parametrize("blocking", [True, False])
+    def test_cli_check_blocking_reads_cross_platform(
+        self: TestCli,
+        blocking: bool,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """Tests _blocking_reads on every platform, including toggling and restoring nonblocking descriptors."""
+        valid_id = create_id()
+        calls: list[tuple[int, bool]] = []
+
+        class _FdStdin(io.StringIO):
+            def fileno(self: _FdStdin) -> int:
+                return 42
+
+        monkeypatch.setattr(os, "get_blocking", lambda _fd: blocking, raising=False)
+        monkeypatch.setattr(os, "set_blocking", lambda fd, flag: calls.append((fd, flag)), raising=False)
+        monkeypatch.setattr("sys.stdin", _FdStdin(f"{valid_id}\n"))
+        _assert_cli_exits(["--check", "-"], 0)
+        assert capsys.readouterr().out == f"{valid_id}: valid\n"
+        assert calls == ([] if blocking else [(42, True), (42, False)])
+
+    @pytest.mark.parametrize("failing", ["get_blocking", "set_blocking"])
+    def test_cli_check_blocking_reads_permission_error_cross_platform(
+        self: TestCli,
+        failing: str,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Tests that PermissionError from get_blocking or set_blocking propagates on every platform."""
+
+        class _FdStdin(io.StringIO):
+            def fileno(self: _FdStdin) -> int:
+                return 42
+
+        def raise_denied(*_args: object) -> None:
+            msg = "denied"
+            raise PermissionError(msg)
+
+        monkeypatch.setattr(
+            os,
+            "get_blocking",
+            raise_denied if failing == "get_blocking" else (lambda _fd: False),
+            raising=False,
+        )
+        monkeypatch.setattr(
+            os,
+            "set_blocking",
+            raise_denied if failing == "set_blocking" else (lambda _fd, _flag: None),
+            raising=False,
+        )
+        monkeypatch.setattr("sys.stdin", _FdStdin(f"{create_id()}\n"))
+        with pytest.raises(PermissionError, match="denied"):
+            cli_main(["--check", "-"])
+
+    @pytest.mark.parametrize("restore_error", [False, True])
+    def test_cli_check_blocking_reads_restores_on_error_and_early_abort(
+        self: TestCli,
+        restore_error: bool,
+        monkeypatch: pytest.MonkeyPatch,
+        mocker: Mock,
+    ) -> None:
+        """Tests that nonblocking mode is restored on read errors or stdout abort and restore EBADF never masks EIO."""
+        valid_id = create_id()
+        calls: list[tuple[int, bool]] = []
+
+        def fake_set_blocking(fd: int, flag: bool) -> None:
+            calls.append((fd, flag))
+            if restore_error and not flag:
+                raise OSError(errno.EBADF, "bad fd")
+
+        class _FailingStdin:
+            def fileno(self: _FailingStdin) -> int:
+                return 42
+
+            def __iter__(self: _FailingStdin) -> _FailingStdin:
+                return self
+
+            def __next__(self: _FailingStdin) -> str:
+                raise OSError(errno.EIO, "io error")
+
+        monkeypatch.setattr(os, "get_blocking", lambda _fd: False, raising=False)
+        monkeypatch.setattr(os, "set_blocking", fake_set_blocking, raising=False)
+        monkeypatch.setattr("sys.stdin", _FailingStdin())
+        with pytest.raises(OSError, match="io error") as exc_info:
+            cli_main(["--check", "-"])
+        assert exc_info.value.errno == errno.EIO
+        assert calls == [(42, True), (42, False)]
+
+        calls.clear()
+
+        class _TwoLineStdin(io.StringIO):
+            def fileno(self: _TwoLineStdin) -> int:
+                return 42
+
+        broken_stdout = mocker.Mock(closed=False)
+        broken_stdout.fileno.side_effect = io.UnsupportedOperation("fileno")
+        broken_stdout.write.side_effect = BrokenPipeError("broken pipe")
+        monkeypatch.setattr("sys.stdin", _TwoLineStdin(f"{valid_id}\n{valid_id}\n"))
+        monkeypatch.setattr("sys.stdout", broken_stdout)
+        _assert_cli_exits(["--check", "-"], 1)
+        assert calls == [(42, True), (42, False)]
+
     def test_cli_closed_stdio(
         self: TestCli,
         monkeypatch: pytest.MonkeyPatch,

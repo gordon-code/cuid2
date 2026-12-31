@@ -527,6 +527,22 @@ class TestCuid:
         assert clone.rng is clone._state.random
         assert Cuid.is_cuid(clone.generate())
 
+    def test_deepcopy_reseeds_reused_random_generator_after_pid_change(self: TestCuid, mocker: Mock) -> None:
+        """Tests that deepcopy in a forked child reseeds a reused stateful RNG instead of replaying the stream."""
+        rng = random.Random(12345)  # noqa: S311
+        cuid = Cuid(random_generator=lambda: rng)
+        seed_spy = mocker.spy(rng, "seed")
+
+        same_process_clone = copy.deepcopy(cuid)
+        assert same_process_clone._state.random is rng
+        seed_spy.assert_not_called()
+
+        mocker.patch("os.getpid", return_value=os.getpid() + 1)
+        child_clone = copy.deepcopy(cuid)
+        assert child_clone._state.random is rng
+        seed_spy.assert_called_once_with()
+        assert Cuid.is_cuid(child_clone.generate())
+
     def test_rebuild_retries_factory_after_failed_child_state_build(self: TestCuid, mocker: Mock) -> None:
         """Tests that a failed post-fork state rebuild does not cache the broken RNG on subsequent calls."""
         calls = 0
@@ -550,6 +566,65 @@ class TestCuid:
             cuid.generate()
         assert calls == 2
         assert Cuid.is_cuid(cuid.generate())
+        assert calls == 3
+
+    def test_concurrent_rebuild_retries_factory_after_failed_child_state_build(self: TestCuid, mocker: Mock) -> None:
+        """Tests that a thread waiting on a failed pending source retries the factory instead of reusing it."""
+        calls = 0
+        in_broken_build = threading.Event()
+        release_broken_build = threading.Event()
+
+        class _BlockingBrokenRandom(random.Random):
+            def getrandbits(self: _BlockingBrokenRandom, k: int) -> int:
+                del k
+                in_broken_build.set()
+                assert release_broken_build.wait(timeout=10)
+                msg = "transient concurrent rng failure"
+                raise RuntimeError(msg)
+
+        def rng_factory() -> random.Random:
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                return _BlockingBrokenRandom(1)
+            return random.Random(calls)  # noqa: S311
+
+        cuid = Cuid(random_generator=rng_factory)
+        mocker.patch("os.getpid", return_value=os.getpid() + 1)
+
+        first_errors: list[BaseException] = []
+        second_results: list[str] = []
+        second_errors: list[BaseException] = []
+
+        def first_worker() -> None:
+            try:
+                cuid.generate()
+            except BaseException as exc:  # noqa: BLE001
+                first_errors.append(exc)
+
+        def second_worker() -> None:
+            try:
+                second_results.append(cuid.generate())
+            except BaseException as exc:  # noqa: BLE001
+                second_errors.append(exc)
+
+        t1 = threading.Thread(target=first_worker, daemon=True)
+        t1.start()
+        assert in_broken_build.wait(timeout=10)
+        t2 = threading.Thread(target=second_worker, daemon=True)
+        t2.start()
+        time.sleep(0.05)  # let t2 read _pending_source and block on source.build_lock
+        release_broken_build.set()
+        t1.join(timeout=5)
+        t2.join(timeout=5)
+
+        assert not t1.is_alive()
+        assert not t2.is_alive()
+        assert len(first_errors) == 1
+        assert isinstance(first_errors[0], RuntimeError)
+        assert second_errors == []
+        assert len(second_results) == 1
+        assert Cuid.is_cuid(second_results[0])
         assert calls == 3
 
     def test_deepcopy_serializes_reused_random_generator(self: TestCuid) -> None:

@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
+import itertools
 import os
 import threading
 from functools import partial
 from hashlib import sha3_512
-from itertools import count as _iter_count
 from math import floor
 from typing import TYPE_CHECKING
 
@@ -133,7 +133,7 @@ def create_counter(count: int) -> Callable[[], int]:
     locks: dict[int, threading.RLock] = {}
     # next() claims a step in one uninterruptible C call, so a signal handler that re-enters the counter on the same
     # thread, which the re-entrant lock lets through, always gets a different step.
-    steps = _iter_count(1)
+    steps = itertools.count(1)
 
     def counter() -> int:
         pid: int = os.getpid()

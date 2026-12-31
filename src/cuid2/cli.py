@@ -7,7 +7,7 @@ import io
 import os
 import sys
 from argparse import SUPPRESS, Action, ArgumentParser, ArgumentTypeError, RawDescriptionHelpFormatter
-from contextlib import contextmanager, suppress
+from contextlib import closing, contextmanager, suppress
 from functools import partial
 from typing import TYPE_CHECKING
 
@@ -18,7 +18,7 @@ __all__ = ["main"]
 
 if TYPE_CHECKING:
     from argparse import Namespace
-    from collections.abc import Callable, Generator, Iterable, Iterator, Sequence
+    from collections.abc import Callable, Generator, Iterable, Sequence
     from random import Random
     from typing import TextIO
 
@@ -287,6 +287,7 @@ def _blocking_reads(stdin: TextIO) -> Generator[None, None, None]:
         fd = stdin.fileno()
         blocking = os.get_blocking(fd)
     except PermissionError:
+        # Failing to query blocking mode must propagate: reading anyway could stop early on nonblocking stdin.
         raise
     except (AttributeError, OSError, TypeError, ValueError):
         # Streams without a usable descriptor are read as they are (os.get_blocking needs Python 3.12+ on Windows).
@@ -300,10 +301,11 @@ def _blocking_reads(stdin: TextIO) -> Generator[None, None, None]:
     try:
         yield
     finally:
-        os.set_blocking(fd, False)
+        with suppress(OSError):
+            os.set_blocking(fd, False)
 
 
-def _iter_candidates(check_arg: str) -> Iterator[str]:
+def _iter_candidates(check_arg: str) -> Generator[str, None, None]:
     if check_arg != "-":
         yield check_arg
         return
@@ -331,16 +333,17 @@ def _run_check(check_arg: str, target_length: int | None, *, quiet: bool) -> int
     all_valid = True
     exhausted = False
 
-    def _evaluate() -> Iterator[str]:
+    def _evaluate() -> Generator[str, None, None]:
         nonlocal all_valid, exhausted
         try:
-            for candidate in _iter_candidates(check_arg):
-                valid = is_cuid(candidate, min_length=min_len, max_length=max_len)
-                all_valid = all_valid and valid
-                if not quiet:
-                    # ascii() escapes control, non-ASCII, and surrogate-escaped bytes from untrusted input.
-                    label = ascii(candidate)[1:-1] if candidate else "<empty>"
-                    yield f"{label}: {'valid' if valid else 'invalid'}\n"
+            with closing(_iter_candidates(check_arg)) as candidates:
+                for candidate in candidates:
+                    valid = is_cuid(candidate, min_length=min_len, max_length=max_len)
+                    all_valid = all_valid and valid
+                    if not quiet:
+                        # ascii() escapes control, non-ASCII, and surrogate-escaped bytes from untrusted input.
+                        label = ascii(candidate)[1:-1] if candidate else "<empty>"
+                        yield f"{label}: {'valid' if valid else 'invalid'}\n"
             exhausted = True
         except (OSError, ValueError) as exc:
             # Only a closed or unreadable stdin (None, closed file, EBADF; UnicodeDecodeError is a ValueError)
@@ -349,10 +352,12 @@ def _run_check(check_arg: str, target_length: int | None, *, quiet: bool) -> int
                 raise
 
     if quiet:
-        any(_evaluate())
+        with closing(_evaluate()) as lines:
+            any(lines)
         return 0 if all_valid and exhausted else 1
 
-    wrote = _write_lines(_evaluate())
+    with closing(_evaluate()) as lines:
+        wrote = _write_lines(lines)
     # A closed stdin or stdout stops evaluation early; unchecked or unwritten candidates must not count as valid.
     return 0 if all_valid and exhausted and wrote else 1
 

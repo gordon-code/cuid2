@@ -235,12 +235,15 @@ class Cuid:
 
     def __deepcopy__(self: Cuid, memo: dict[int, object]) -> Cuid:
         """Return an independent generator that never clones the lock, random generator state, or counter."""
+        pid: int = os.getpid()
+        previous_state: _GeneratorState = self._state
+        previous_random: Random | None = previous_state.random if previous_state.pid != pid else None
         clone = copy(self)
         memo[id(self)] = clone
         clone._pending_source = None  # noqa: SLF001
-        clone._state = clone._create_state(clone._create_source(os.getpid()), previous_random=None)  # noqa: SLF001
+        clone._state = clone._create_state(clone._create_source(pid), previous_random=previous_random)  # noqa: SLF001
         # Preserve aliases to this instance's RNG (such as a SystemRandom stored in a subclass slot or dict).
-        memo.setdefault(id(self._state.random), clone._state.random)  # noqa: SLF001
+        memo.setdefault(id(previous_state.random), clone._state.random)  # noqa: SLF001
         # The default state is the instance dict, or a (dict, slots) pair when a subclass has set __slots__ attributes.
         raw_state: object = object.__getstate__(self)
         attributes: dict[str, object]
@@ -257,27 +260,31 @@ class Cuid:
 
     def _current_state(self: Cuid) -> _GeneratorState:
         """Return the state for the current process, rebuilding it once on the first call after a fork."""
-        state: _GeneratorState = self._state
-        pid: int = os.getpid()
-        if state.pid == pid:
-            return state
-        with _process_lock(pid):
-            state = self._state
+        while True:
+            state: _GeneratorState = self._state
+            pid: int = os.getpid()
             if state.pid == pid:
                 return state
-            source: _StateSource | None = self._pending_source
-            if source is None or source.pid != pid:
-                source = self._pending_source = self._create_source(pid)
-        # Wait for the build lock only after releasing the process lock: the thread that holds a shared random
-        # generator's lock may need the process lock, for example when its counter calls create_id().
-        with source.build_lock:
-            state = self._state
-            if state.pid != pid:
+            with _process_lock(pid):
+                state = self._state
+                if state.pid == pid:
+                    return state
+                source: _StateSource | None = self._pending_source
+                if source is None or source.pid != pid:
+                    source = self._pending_source = self._create_source(pid)
+            # Wait for the build lock only after releasing the process lock: the thread that holds a shared random
+            # generator's lock may need the process lock, for example when its counter calls create_id().
+            with source.build_lock:
+                state = self._state
+                if state.pid == pid:
+                    return state
+                if self._pending_source is not source:
+                    continue
                 try:
                     state = self._state = self._create_state(source, previous_random=state.random)
                 finally:
                     self._pending_source = None
-        return state
+                return state
 
     def _create_source(self: Cuid, pid: int) -> _StateSource:
         """Create the random generator for process `pid` and find the locks that guard it."""
