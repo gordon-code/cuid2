@@ -534,6 +534,31 @@ class TestCuid:
         assert clone.private() is not cuid.private()
         assert not hasattr(clone, "unset")
 
+    def test_deepcopy_copies_all_slotted_subclass_with_empty_dict(self: TestCuid) -> None:
+        """Tests that deepcopy handles a slotted subclass whose __dict__ is empty (object.__getstate__ returns None)."""
+
+        class _AllSlottedCuid(Cuid):
+            __slots__ = (
+                "_counter_factory",
+                "_fingerprint_factory",
+                "_length",
+                "_pending_source",
+                "_random_generator",
+                "_state",
+                "extra",
+            )
+
+            def __init__(self: _AllSlottedCuid) -> None:
+                super().__init__()
+                self.extra = [1, 2, 3]
+
+        cuid = _AllSlottedCuid()
+        assert vars(cuid) == {}
+        clone = copy.deepcopy(cuid)
+        assert clone.extra == [1, 2, 3]
+        assert clone.extra is not cuid.extra
+        assert Cuid.is_cuid(clone.generate())
+
     def test_deepcopy_preserves_slot_alias_to_shared_system_random(self: TestCuid) -> None:
         """Tests that a subclass storing its factory's SystemRandom in __slots__ can still be deep-copied."""
 

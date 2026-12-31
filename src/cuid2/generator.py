@@ -246,14 +246,14 @@ class Cuid:
         memo.setdefault(id(previous_state.random), clone._state.random)  # noqa: SLF001
         # The default state is the instance dict, or a (dict, slots) pair when a subclass has set __slots__ attributes.
         raw_state: object = object.__getstate__(self)
-        attributes: dict[str, object]
+        attributes: dict[str, object] | None
         slots: dict[str, object]
         if isinstance(raw_state, tuple):
-            attributes, slots = cast("tuple[dict[str, object], dict[str, object]]", raw_state)
+            attributes, slots = cast("tuple[dict[str, object] | None, dict[str, object]]", raw_state)
         else:
-            attributes = cast("dict[str, object]", raw_state)
+            attributes = cast("dict[str, object] | None", raw_state)
             slots = {}
-        for name, value in {**attributes, **slots}.items():
+        for name, value in {**(attributes or {}), **slots}.items():
             if name not in _SHARED_ON_DEEPCOPY:
                 setattr(clone, name, deepcopy(value, memo))
         return clone
