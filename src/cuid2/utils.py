@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import os
 import threading
 from functools import partial
@@ -101,7 +102,7 @@ def _letter_and_entropy_source(  # pyright: ignore[reportUnusedFunction]
 
 
 def _create_hash_slice(data: str, start: int, stop: int) -> str:
-    hashed_int: int = int.from_bytes(sha3_512(data.encode()).digest(), byteorder="big")
+    hashed_int: int = int.from_bytes(sha3_512(data.encode(errors="surrogateescape")).digest(), byteorder="big")
     raw_start: int = start + 1
     raw_stop: int = stop + 1
     # Callers pass stop <= BIG_LENGTH. The division fast path is valid only for stop <= 98: with a 99-digit digest and
@@ -125,16 +126,20 @@ def create_counter(count: int) -> Callable[[], int]:
     Callable[[], int]
         Closure function `counter` that takes no arguments and returns an integer. The closure function keeps track
         of a count variable that is initialized with the value passed as an argument to `create_counter`. Each time
-        the closure function is called, it atomically increments the count variable under a lock and returns its
-        new value.
+        the closure function is called, it atomically increments the count variable under a per-process lock and
+        returns its new value.
     """
-    lock = threading.RLock()
+    # Keyed by process ID so a forked child never acquires a lock that a parent thread held at fork time.
+    locks: dict[int, threading.RLock] = {}
+    # next() claims a step in one uninterruptible C call, so a signal handler that re-enters the counter on the same
+    # thread, which the re-entrant lock lets through, always gets a different step.
+    steps = itertools.count(1)
 
     def counter() -> int:
-        nonlocal count
+        pid: int = os.getpid()
+        lock = locks.get(pid) or locks.setdefault(pid, threading.RLock())
         with lock:
-            count += 1
-            return count
+            return count + next(steps)
 
     return counter
 

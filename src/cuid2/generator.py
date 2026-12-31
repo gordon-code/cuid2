@@ -11,7 +11,8 @@ from contextlib import suppress
 from copy import copy, deepcopy
 from functools import partial
 from random import SystemRandom  # secrets.SystemRandom re-exports random.SystemRandom (os.urandom CSPRNG)
-from typing import TYPE_CHECKING, NamedTuple
+from typing import TYPE_CHECKING, NamedTuple, cast
+from weakref import WeakValueDictionary
 
 from cuid2 import utils
 from cuid2.utils import BIG_LENGTH, DEFAULT_LENGTH, INITIAL_COUNT_MAX, MIN_LENGTH
@@ -114,6 +115,15 @@ def is_cuid(cuid_str: str, min_length: int = MIN_LENGTH, max_length: int = BIG_L
     )
 
 
+class _StateSource(NamedTuple):
+    """Random generator and locks from which one instance builds its state for process `pid`."""
+
+    pid: int
+    random: Random
+    lock: threading.RLock | None
+    build_lock: threading.RLock
+
+
 class _GeneratorState(NamedTuple):
     """Per-process generator state, replaced as a whole when a forked child process first generates an ID."""
 
@@ -127,18 +137,29 @@ class _GeneratorState(NamedTuple):
 
 # Factories are shared by reference when a Cuid is deep-copied so that RNG objects they hold are never cloned.
 _SHARED_ON_DEEPCOPY: Final[frozenset[str]] = frozenset(
-    {"_random_generator", "_counter_factory", "_fingerprint_factory", "_state"},
+    {"_random_generator", "_counter_factory", "_fingerprint_factory", "_pending_source", "_state"},
 )
 _process_locks: Final[dict[int, threading.RLock]] = {}
 
 
 def _process_lock(pid: int) -> threading.RLock:
-    """Return the lock that serializes state rebuilds and default generator creation within process `pid`.
+    """Return the lock that serializes random and default generator creation within process `pid`.
 
     Keyed by process ID so a forked child never acquires a lock inherited from its parent, which a parent thread
     that does not exist in the child may hold; `dict.setdefault` gives every thread of a process the same lock.
     """
     return _process_locks.setdefault(pid, threading.RLock())
+
+
+# Keyed by process ID and id() of the random generator. Each _StateSource and _GeneratorState holds both the
+# generator and its lock, so an entry lasts only while its generator is alive and a recycled id() finds no stale lock.
+_random_locks: Final[WeakValueDictionary[tuple[int, int], threading.RLock]] = WeakValueDictionary()
+
+
+def _random_lock(pid: int, random_generator: Random) -> threading.RLock:
+    """Return the lock shared by every Cuid that draws from `random_generator` within process `pid`."""
+    with _process_lock(pid):
+        return _random_locks.setdefault((pid, id(random_generator)), threading.RLock())
 
 
 class Cuid:
@@ -188,8 +209,8 @@ class Cuid:
         `generate()` may be called concurrently from multiple threads, including on free-threaded Python. When
         `random_generator` returns a `random.SystemRandom` instance and `counter` is the default, both of which are
         thread-safe on their own, no instance lock is taken. Otherwise, draws from the random generator and counter
-        are serialized per instance by a re-entrant lock, so a signal handler or finalizer that generates an ID on the
-        same thread does not deadlock.
+        are serialized by a re-entrant lock, so a signal handler or finalizer that generates an ID on the same thread
+        does not deadlock. Instances whose `random_generator` returns the same object share that lock.
 
         Each instance records the process ID that built its state. When `generate()` first runs in a different
         process, such as any `os.fork()` child (including pre-fork servers that fork without running Python's fork
@@ -202,58 +223,98 @@ class Cuid:
         are intended for deterministic single-process tests.
 
         `copy.deepcopy()` returns an independent generator: the three factories are shared by reference, other
-        attributes are deep-copied, and the random generator, counter, fingerprint, and (when one is used) lock are
-        built anew.
+        attributes (including `__slots__`) are deep-copied, and the random generator, counter, and fingerprint are
+        built anew. If `random_generator` returns the same object again, the copy also shares its lock.
         """
         self._length: int = _validate_length(length)
         self._random_generator: Callable[[], Random] = random_generator
         self._counter_factory: Callable[[int], Callable[[], int]] = counter
         self._fingerprint_factory: FingerprintCallable = fingerprint
-        self._state: _GeneratorState = self._create_state(previous_random=None)
+        self._pending_source: _StateSource | None = None
+        self._state: _GeneratorState = self._create_state(self._create_source(os.getpid()), previous_random=None)
 
     def __deepcopy__(self: Cuid, memo: dict[int, object]) -> Cuid:
         """Return an independent generator that never clones the lock, random generator state, or counter."""
+        pid: int = os.getpid()
+        previous_state: _GeneratorState = self._state
+        previous_random: Random | None = previous_state.random if previous_state.pid != pid else None
         clone = copy(self)
         memo[id(self)] = clone
-        for name, value in vars(self).items():
+        clone._pending_source = None  # noqa: SLF001
+        clone._state = clone._create_state(clone._create_source(pid), previous_random=previous_random)  # noqa: SLF001
+        # Preserve aliases to this instance's RNG (such as a SystemRandom stored in a subclass slot or dict).
+        memo.setdefault(id(previous_state.random), clone._state.random)  # noqa: SLF001
+        # The default state is the instance dict, or a (dict, slots) pair when a subclass has set __slots__ attributes.
+        raw_state: object = object.__getstate__(self)
+        attributes: dict[str, object] | None
+        slots: dict[str, object]
+        if isinstance(raw_state, tuple):
+            attributes, slots = cast("tuple[dict[str, object] | None, dict[str, object]]", raw_state)
+        else:
+            attributes = cast("dict[str, object] | None", raw_state)
+            slots = {}
+        for name, value in {**(attributes or {}), **slots}.items():
             if name not in _SHARED_ON_DEEPCOPY:
                 setattr(clone, name, deepcopy(value, memo))
-        clone._state = clone._create_state(previous_random=None)  # noqa: SLF001
         return clone
 
     def _current_state(self: Cuid) -> _GeneratorState:
         """Return the state for the current process, rebuilding it once on the first call after a fork."""
-        state: _GeneratorState = self._state
-        pid: int = os.getpid()
-        if state.pid == pid:
-            return state
-        with _process_lock(pid):
-            state = self._state
-            if state.pid != pid:
-                state = self._state = self._create_state(previous_random=state.random)
-        return state
+        while True:
+            state: _GeneratorState = self._state
+            pid: int = os.getpid()
+            if state.pid == pid:
+                return state
+            with _process_lock(pid):
+                state = self._state
+                if state.pid == pid:
+                    return state
+                source: _StateSource | None = self._pending_source
+                if source is None or source.pid != pid:
+                    source = self._pending_source = self._create_source(pid)
+            # Wait for the build lock only after releasing the process lock: the thread that holds a shared random
+            # generator's lock may need the process lock, for example when its counter calls create_id().
+            with source.build_lock:
+                state = self._state
+                if state.pid == pid:
+                    return state
+                if self._pending_source is not source:
+                    continue
+                try:
+                    state = self._state = self._create_state(source, previous_random=state.random)
+                finally:
+                    self._pending_source = None
+                return state
 
-    def _create_state(self: Cuid, previous_random: Random | None) -> _GeneratorState:
-        """Build the lock, random generator, counter, and fingerprint for the current process."""
+    def _create_source(self: Cuid, pid: int) -> _StateSource:
+        """Create the random generator for process `pid` and find the locks that guard it."""
         random_generator: Random = self._random_generator()
-        if random_generator is previous_random:
-            with suppress(AttributeError, NotImplementedError, TypeError):
-                random_generator.seed()
         # SystemRandom draws are stateless os.urandom reads and create_counter locks internally, so the defaults
         # need no instance lock; any other generator or counter may keep unsynchronized state.
         needs_lock: bool = (
             type(random_generator) is not SystemRandom or self._counter_factory is not utils.create_counter
         )
-        return _GeneratorState(
-            pid=os.getpid(),
-            lock=threading.RLock() if needs_lock else None,
-            random=random_generator,
-            draw=utils._letter_and_entropy_source(random_generator),  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
-            counter=self._counter_factory(
-                utils._create_initial_count(random_generator),  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
-            ),
-            fingerprint=self._fingerprint_factory(random_generator=random_generator),
-        )
+        lock: threading.RLock | None = _random_lock(pid, random_generator) if needs_lock else None
+        return _StateSource(pid=pid, random=random_generator, lock=lock, build_lock=lock or threading.RLock())
+
+    def _create_state(self: Cuid, source: _StateSource, previous_random: Random | None) -> _GeneratorState:
+        """Build the counter and fingerprint, reseeding a random generator that was reused from before a fork."""
+        random_generator: Random = source.random
+        # Another instance may already be drawing from a reused random generator.
+        with source.build_lock:
+            if random_generator is previous_random:
+                with suppress(AttributeError, NotImplementedError, TypeError):
+                    random_generator.seed()
+            return _GeneratorState(
+                pid=source.pid,
+                lock=source.lock,
+                random=random_generator,
+                draw=utils._letter_and_entropy_source(random_generator),  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
+                counter=self._counter_factory(
+                    utils._create_initial_count(random_generator),  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
+                ),
+                fingerprint=self._fingerprint_factory(random_generator=random_generator),
+            )
 
     def generate(self: Cuid, length: int | None = None) -> str:
         """Generate a universally unique, base36-encoded string with a specified length.

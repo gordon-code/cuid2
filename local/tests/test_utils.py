@@ -4,6 +4,7 @@ import math
 import os
 import random
 import string
+import sys
 import threading
 import time
 from hashlib import sha3_512
@@ -16,6 +17,8 @@ from cuid2 import Cuid, utils
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from types import FrameType
+    from typing import Any
     from unittest.mock import Mock
 
 
@@ -287,6 +290,15 @@ class TestCreateFingerprint:
         with pytest.raises(AttributeError):
             utils.create_fingerprint(random_generator=None)  # type: ignore[arg-type]
 
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX byte environment required")
+    def test_create_fingerprint_with_non_utf8_env_key(
+        self: TestCreateFingerprint,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Tests that an environment variable name that is not valid UTF-8 does not break the default fingerprint."""
+        monkeypatch.setenv(os.fsdecode(b"APP_\xff"), "1")
+        assert len(utils.create_fingerprint(random.SystemRandom())) == utils.BIG_LENGTH
+
 
 class TestCreateCounter:
     #  Tests that create_counter returns a function
@@ -421,6 +433,88 @@ class TestCreateCounter:
         assert not thread.is_alive(), "re-entrant counter call deadlocked on the counter lock"
         assert len(outer) == 1
         assert nested[0] >= 1
+
+    def test_counter_reentrant_calls_return_distinct_values(self: TestCreateCounter) -> None:
+        """Tests that a call re-entered in the middle of an increment never returns the outer call's value."""
+        nested: list[int] = []
+
+        class _ReentrantInt(int):
+            def __add__(self: _ReentrantInt, other: int) -> _ReentrantInt:
+                if not nested:
+                    nested.append(0)
+                    nested[0] = int(counter())
+                return _ReentrantInt(super().__add__(other))
+
+        counter = utils.create_counter(_ReentrantInt(0))
+        outer = int(counter())
+        assert sorted([nested[0], outer, int(counter())]) == [1, 2, 3]
+
+    def test_counter_reentered_at_any_instruction_returns_distinct_values(self: TestCreateCounter) -> None:
+        """Tests that a signal handler calling the counter between any two bytecode instructions gets its own value."""
+
+        def call_reentering_at(step: int) -> tuple[list[int], bool]:
+            counter = utils.create_counter(0)
+            values: list[int] = []
+            remaining = step
+
+            def trace(frame: FrameType, event: str, _arg: object) -> Callable[..., Any] | None:
+                nonlocal remaining
+                if frame.f_code is not counter.__code__:
+                    return None
+                frame.f_trace_opcodes = True
+                if event == "opcode":
+                    if remaining == 0:
+                        values.append(counter())
+                    remaining -= 1
+                return trace
+
+            previous_trace = sys.gettrace()
+            sys._getframe().f_trace_opcodes = True  # Python 3.12 needs this before settrace() to emit opcode events
+            sys.settrace(trace)
+            try:
+                outer = counter()
+            finally:
+                sys.settrace(previous_trace)
+            reentered = bool(values)
+            return [*values, outer, counter()], reentered
+
+        step = 0
+        while True:
+            values, reentered = call_reentering_at(step)
+            if not reentered:
+                break
+            assert sorted(values) == [1, 2, 3], f"re-entered at instruction {step}"
+            step += 1
+        assert step > 10
+
+    def test_counter_never_acquires_lock_inherited_from_parent(self: TestCreateCounter, mocker: Mock) -> None:
+        """Tests that a new process does not wait for a counter lock that a parent thread held at fork time."""
+        holding = threading.Event()
+        release = threading.Event()
+
+        class _BlockingInt(int):
+            def __add__(self: _BlockingInt, other: int) -> int:
+                if not holding.is_set():
+                    holding.set()
+                    release.wait()
+                return super().__add__(other)
+
+        counter = utils.create_counter(_BlockingInt(0))
+        holder = threading.Thread(target=counter, daemon=True)
+        holder.start()
+        assert holding.wait(timeout=10)
+        values: list[int] = []
+        try:
+            mocker.patch("os.getpid", return_value=os.getpid() + 1)
+            worker = threading.Thread(target=lambda: values.extend([counter(), counter()]), daemon=True)
+            worker.start()
+            worker.join(timeout=5)
+            assert not worker.is_alive(), "counter blocked on a lock held at fork time"
+        finally:
+            release.set()
+            holder.join(timeout=10)
+        assert len(values) == 2
+        assert values[1] == values[0] + 1
 
 
 class TestFixedPointScalingAndHashSlice:

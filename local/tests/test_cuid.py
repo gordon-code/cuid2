@@ -41,6 +41,30 @@ if TYPE_CHECKING:
     from unittest.mock import Mock
 
 
+class _NotifyingLock:
+    def __init__(self: _NotifyingLock, inner: threading.RLock, on_enter: Callable[[], None]) -> None:
+        self._inner = inner
+        self._on_enter = on_enter
+
+    def __enter__(self: _NotifyingLock) -> bool:
+        self._on_enter()
+        return self._inner.acquire()
+
+    def __exit__(self: _NotifyingLock, *_args: object) -> None:
+        self._inner.release()
+
+
+def _track_random_locks(monkeypatch: pytest.MonkeyPatch, on_enter: Callable[[], None]) -> None:
+    real_random_lock = cuid2.generator._random_lock
+    wrapped_locks: dict[int, _NotifyingLock] = {}
+
+    def tracked_random_lock(pid: int, random_generator: random.Random) -> _NotifyingLock:
+        lock = real_random_lock(pid, random_generator)
+        return wrapped_locks.setdefault(id(lock), _NotifyingLock(lock, on_enter))
+
+    monkeypatch.setattr(cuid2.generator, "_random_lock", tracked_random_lock)
+
+
 class TestCuid:
     #  Tests execution time to ensure that time complexity doesn't increase.
     @pytest.mark.slow
@@ -484,6 +508,288 @@ class TestCuid:
         assert clone.me is clone
         assert clone.tags == ["a"]
         assert clone.tags is not cuid.tags
+
+    def test_deepcopy_copies_subclass_slots(self: TestCuid) -> None:
+        """Tests that deepcopy deep-copies set `__slots__` attributes (private ones too) and leaves others unset."""
+
+        class _SlottedCuid(Cuid):
+            __slots__ = ("__private", "me", "tags", "unset")
+
+            def __init__(self: _SlottedCuid) -> None:
+                super().__init__()
+                self.me = self
+                self.tags = ["a"]
+                self.__private = ["b"]
+
+            def private(self: _SlottedCuid) -> list[str]:
+                return self.__private
+
+        cuid = _SlottedCuid()
+        clone = copy.deepcopy(cuid)
+
+        assert clone.me is clone
+        assert clone.tags == ["a"]
+        assert clone.tags is not cuid.tags
+        assert clone.private() == ["b"]
+        assert clone.private() is not cuid.private()
+        assert not hasattr(clone, "unset")
+
+    def test_deepcopy_copies_all_slotted_subclass_with_empty_dict(self: TestCuid) -> None:
+        """Tests that deepcopy handles a slotted subclass whose __dict__ is empty (object.__getstate__ returns None)."""
+
+        class _AllSlottedCuid(Cuid):
+            __slots__ = (
+                "_counter_factory",
+                "_fingerprint_factory",
+                "_length",
+                "_pending_source",
+                "_random_generator",
+                "_state",
+                "extra",
+            )
+
+            def __init__(self: _AllSlottedCuid) -> None:
+                super().__init__()
+                self.extra = [1, 2, 3]
+
+        cuid = _AllSlottedCuid()
+        assert vars(cuid) == {}
+        clone = copy.deepcopy(cuid)
+        assert clone.extra == [1, 2, 3]
+        assert clone.extra is not cuid.extra
+        assert Cuid.is_cuid(clone.generate())
+
+    def test_deepcopy_preserves_slot_alias_to_shared_system_random(self: TestCuid) -> None:
+        """Tests that a subclass storing its factory's SystemRandom in __slots__ can still be deep-copied."""
+
+        class _SlottedSystemRandomCuid(Cuid):
+            __slots__ = ("rng",)
+
+            def __init__(self: _SlottedSystemRandomCuid) -> None:
+                rng = random.SystemRandom()
+                super().__init__(random_generator=lambda: rng)
+                self.rng = rng
+
+        cuid = _SlottedSystemRandomCuid()
+        clone = copy.deepcopy(cuid)
+        assert clone.rng is cuid.rng
+        assert clone.rng is clone._state.random
+        assert Cuid.is_cuid(clone.generate())
+
+    def test_deepcopy_reseeds_reused_random_generator_after_pid_change(self: TestCuid, mocker: Mock) -> None:
+        """Tests that deepcopy in a forked child reseeds a reused stateful RNG instead of replaying the stream."""
+        rng = random.Random(12345)  # noqa: S311
+        cuid = Cuid(random_generator=lambda: rng)
+        seed_spy = mocker.spy(rng, "seed")
+
+        same_process_clone = copy.deepcopy(cuid)
+        assert same_process_clone._state.random is rng
+        seed_spy.assert_not_called()
+
+        mocker.patch("os.getpid", return_value=os.getpid() + 1)
+        child_clone = copy.deepcopy(cuid)
+        assert child_clone._state.random is rng
+        seed_spy.assert_called_once_with()
+        assert Cuid.is_cuid(child_clone.generate())
+
+    def test_rebuild_retries_factory_after_failed_child_state_build(self: TestCuid, mocker: Mock) -> None:
+        """Tests that a failed post-fork state rebuild does not cache the broken RNG on subsequent calls."""
+        calls = 0
+
+        class _BrokenRandom(random.Random):
+            def getrandbits(self: _BrokenRandom, k: int) -> int:
+                del k
+                msg = "transient rng failure"
+                raise RuntimeError(msg)
+
+        def rng_factory() -> random.Random:
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                return _BrokenRandom(1)
+            return random.Random(calls)  # noqa: S311
+
+        cuid = Cuid(random_generator=rng_factory)
+        mocker.patch("os.getpid", return_value=os.getpid() + 1)
+        with pytest.raises(RuntimeError, match="transient rng failure"):
+            cuid.generate()
+        assert calls == 2
+        assert Cuid.is_cuid(cuid.generate())
+        assert calls == 3
+
+    def test_concurrent_rebuild_retries_factory_after_failed_child_state_build(
+        self: TestCuid,
+        monkeypatch: pytest.MonkeyPatch,
+        mocker: Mock,
+    ) -> None:
+        """Tests that a thread waiting on a failed pending source retries the factory instead of reusing it."""
+        calls = 0
+        in_broken_build = threading.Event()
+        t2_waiting = threading.Event()
+
+        class _BlockingBrokenRandom(random.Random):
+            def getrandbits(self: _BlockingBrokenRandom, k: int) -> int:
+                del k
+                in_broken_build.set()
+                assert t2_waiting.wait(timeout=10)
+                msg = "transient concurrent rng failure"
+                raise RuntimeError(msg)
+
+        def rng_factory() -> random.Random:
+            nonlocal calls
+            calls += 1
+            return _BlockingBrokenRandom(1) if calls == 2 else random.Random(calls)  # noqa: S311
+
+        cuid = Cuid(random_generator=rng_factory)
+        _track_random_locks(monkeypatch, lambda: t2_waiting.set() if threading.current_thread().name == "t2" else None)
+        mocker.patch("os.getpid", return_value=os.getpid() + 1)
+
+        first_errors: list[BaseException] = []
+        second_results: list[str] = []
+        second_errors: list[BaseException] = []
+
+        def run_worker(results: list[str] | None, errors: list[BaseException]) -> None:
+            try:
+                value = cuid.generate()
+                if results is not None:
+                    results.append(value)
+            except BaseException as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        t1 = threading.Thread(target=run_worker, args=(None, first_errors), name="t1", daemon=True)
+        t1.start()
+        assert in_broken_build.wait(timeout=10)
+        t2 = threading.Thread(target=run_worker, args=(second_results, second_errors), name="t2", daemon=True)
+        t2.start()
+        t1.join(timeout=5)
+        t2.join(timeout=5)
+
+        assert not t1.is_alive()
+        assert not t2.is_alive()
+        assert len(first_errors) == 1
+        assert isinstance(first_errors[0], RuntimeError)
+        assert second_errors == []
+        assert len(second_results) == 1
+        assert Cuid.is_cuid(second_results[0])
+        assert calls == 3
+
+    def test_deepcopy_serializes_reused_random_generator(self: TestCuid) -> None:
+        """Tests that copies reusing one RNG instance never draw from it concurrently, even while being copied."""
+
+        class _NonReentrantRandom(random.Random):
+            busy = False
+
+            def getrandbits(self: _NonReentrantRandom, k: int) -> int:
+                if self.busy:
+                    msg = "Concurrent access to non-reentrant random generator"
+                    raise RuntimeError(msg)
+                self.busy = True
+                try:
+                    time.sleep(0.0001)
+                    return super().getrandbits(k)
+                finally:
+                    self.busy = False
+
+        rng = _NonReentrantRandom(42)
+        cuid = Cuid(random_generator=lambda: rng)
+        barrier = threading.Barrier(4)
+        errors: list[BaseException] = []
+
+        def worker() -> None:
+            try:
+                barrier.wait()
+                for _ in range(10):
+                    copy.deepcopy(cuid).generate()
+                    cuid.generate()
+            except BaseException as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker) for _ in range(4)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        assert errors == []
+
+    def test_deepcopy_shares_lock_of_reused_random_generator_across_pid_change(self: TestCuid, mocker: Mock) -> None:
+        """Tests that copies reusing one RNG instance share one lock, including after each rebuilds in a new process."""
+        rng = random.Random(7)  # noqa: S311
+        cuid = Cuid(random_generator=lambda: rng)
+        clone = copy.deepcopy(cuid)
+        parent_lock = cuid._state.lock
+        assert parent_lock is not None
+        assert clone._state.lock is parent_lock
+
+        mocker.patch("os.getpid", return_value=os.getpid() + 1)
+        assert cuid.generate() != clone.generate()
+        assert cuid._state.lock is not None
+        assert cuid._state.lock is not parent_lock
+        assert clone._state.lock is cuid._state.lock
+
+    def test_rebuild_never_waits_for_shared_random_lock_while_holding_process_lock(
+        self: TestCuid,
+        monkeypatch: pytest.MonkeyPatch,
+        mocker: Mock,
+    ) -> None:
+        """Tests that a counter calling create_id() does not deadlock with threads rebuilding a deep copy."""
+        rng = random.Random(7)  # noqa: S311
+        rng_factory = mocker.Mock(return_value=rng)
+        drawing = threading.Event()
+        rebuilding = threading.Event()
+        rebuilders_waiting = threading.Event()
+        waiting_count = 0
+        waiting_guard = threading.Lock()
+
+        def on_lock_enter() -> None:
+            nonlocal waiting_count
+            if threading.current_thread().name.startswith("rebuilder-"):
+                with waiting_guard:
+                    waiting_count += 1
+                    if waiting_count == 2:
+                        rebuilders_waiting.set()
+
+        def counter_factory(start: int) -> Callable[[], int]:
+            count = utils.create_counter(start)
+
+            def counter() -> int:
+                if threading.current_thread().name == "drawer":
+                    drawing.set()
+                    assert rebuilding.wait(timeout=10)
+                    assert rebuilders_waiting.wait(timeout=10)
+                    create_id()
+                return count()
+
+            return counter
+
+        cuid = Cuid(random_generator=rng_factory, counter=counter_factory)
+        clone = copy.deepcopy(cuid)
+        _track_random_locks(monkeypatch, on_lock_enter)
+        monkeypatch.setattr(cuid2.generator, "_default_generator", Cuid())
+        mocker.patch("os.getpid", return_value=os.getpid() + 1)
+        cuid.generate()
+
+        def signal_rebuild() -> random.Random:
+            rebuilding.set()
+            return rng
+
+        rng_factory.reset_mock()
+        rng_factory.side_effect = signal_rebuild
+
+        generated: list[str] = []
+        drawer = threading.Thread(target=lambda: generated.append(cuid.generate()), name="drawer", daemon=True)
+        rebuilders = [
+            threading.Thread(target=lambda: generated.append(clone.generate()), name=f"rebuilder-{tag}", daemon=True)
+            for tag in "ab"
+        ]
+        drawer.start()
+        assert drawing.wait(timeout=10)
+        for thread in rebuilders:
+            thread.start()
+        for thread in (drawer, *rebuilders):
+            thread.join(timeout=5)
+            assert not thread.is_alive(), "rebuild and create_id() deadlocked"
+        assert len(set(generated)) == 3
+        rng_factory.assert_called_once_with()
 
 
 class TestIsCuid:
