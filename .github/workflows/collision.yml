@@ -27,7 +27,7 @@ jobs:
       - name: Set up uv
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
-          version: "0.13.16"
+          version: "0.14.0"
           python-version: "3.13"
       - name: Install dependencies
         run: uv sync --locked --no-default-groups --group test --no-editable
